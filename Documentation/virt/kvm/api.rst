@@ -8906,6 +8906,10 @@ current state of the entry::
   #define KVM_DIRTY_GFN_F_DIRTY           BIT(0)
   #define KVM_DIRTY_GFN_F_RESET           BIT(1)
   #define KVM_DIRTY_GFN_F_MASK            0x3
+  #define KVM_DIRTY_GFN_F_ORDER_SHIFT     2
+  #define KVM_DIRTY_GFN_F_ORDER_MASK      (0x3fU << KVM_DIRTY_GFN_F_ORDER_SHIFT)
+
+See :ref:`KVM_CAP_DIRTY_RING_LOG_HUGEPAGE` for the meaning of the order bits.
 
 Userspace should call KVM_ENABLE_CAP ioctl right after KVM_CREATE_VM
 ioctl to enable this capability for the new guest and set the size of
@@ -9006,7 +9010,28 @@ command KVM_DEV_ARM_{VGIC_GRP_CTRL, ITS_RESTORE_TABLES} on KVM device
 vgic3 pending table through KVM_DEV_ARM_VGIC_{GRP_CTRL, SAVE_PENDING_TABLES}
 command on KVM device "kvm-arm-vgic-v3".
 
-7.37 KVM_CAP_PMU_CAPABILITY
+.. _KVM_CAP_DIRTY_RING_LOG_HUGEPAGE:
+
+7.37 KVM_CAP_DIRTY_RING_LOG_HUGEPAGE
+------------------------------------
+
+:Architectures: riscv
+:Type: vm
+:Parameters: args[0] is the maximum dirty ring entry order.
+:Returns: 0 on success, -E2BIG if the order exceeds the supported maximum,
+          or -EINVAL if the ring is disabled, a backup bitmap is enabled,
+          a vCPU exists, or a nonzero order has already been set.
+
+KVM_CHECK_EXTENSION returns the maximum supported order, or zero if
+unsupported. The default order is zero.
+
+Each entry reports its actual order. The starting GFN is aligned to the
+entry size and the range lies within the memory slot.
+
+When harvesting entries as described in :ref:`KVM_CAP_DIRTY_LOG_RING`,
+userspace must preserve the order bits.
+
+7.38 KVM_CAP_PMU_CAPABILITY
 ---------------------------
 
 :Architectures: x86
@@ -9027,7 +9052,7 @@ At this time, KVM_PMU_CAP_DISABLE is the only capability.  Setting
 this capability will disable PMU virtualization for that VM.  Usermode
 should adjust CPUID leaf 0xA to reflect that the PMU is disabled.
 
-7.38 KVM_CAP_VM_DISABLE_NX_HUGE_PAGES
+7.39 KVM_CAP_VM_DISABLE_NX_HUGE_PAGES
 -------------------------------------
 
 :Architectures: x86
@@ -9043,7 +9068,7 @@ The capability has no effect if the nx_huge_pages module parameter is not set.
 
 This capability may only be set before any vCPUs are created.
 
-7.39 KVM_CAP_ARM_EAGER_SPLIT_CHUNK_SIZE
+7.40 KVM_CAP_ARM_EAGER_SPLIT_CHUNK_SIZE
 ---------------------------------------
 
 :Architectures: arm64
@@ -9069,7 +9094,7 @@ block sizes is exposed in KVM_CAP_ARM_SUPPORTED_BLOCK_SIZES as a
 64-bit bitmap (each bit describing a block size). The default value is
 0, to disable the eager page splitting.
 
-7.40 KVM_CAP_EXIT_HYPERCALL
+7.41 KVM_CAP_EXIT_HYPERCALL
 ---------------------------
 
 :Architectures: x86
@@ -9090,7 +9115,7 @@ of the result of KVM_CHECK_EXTENSION.  KVM will forward to userspace
 the hypercalls whose corresponding bit is in the argument, and return
 ENOSYS for the others.
 
-7.41 KVM_CAP_ARM_SYSTEM_SUSPEND
+7.42 KVM_CAP_ARM_SYSTEM_SUSPEND
 -------------------------------
 
 :Architectures: arm64
@@ -9099,7 +9124,7 @@ ENOSYS for the others.
 When enabled, KVM will exit to userspace with KVM_EXIT_SYSTEM_EVENT of
 type KVM_SYSTEM_EVENT_SUSPEND to process the guest suspend request.
 
-7.42 KVM_CAP_ARM_WRITABLE_IMP_ID_REGS
+7.43 KVM_CAP_ARM_WRITABLE_IMP_ID_REGS
 -------------------------------------
 
 :Architectures: arm64
@@ -9117,7 +9142,7 @@ aforementioned registers before the first KVM_RUN. These registers are VM
 scoped, meaning that the same set of values are presented on all vCPUs in a
 given VM.
 
-7.43 KVM_CAP_RISCV_MP_STATE_RESET
+7.44 KVM_CAP_RISCV_MP_STATE_RESET
 ---------------------------------
 
 :Architectures: riscv
@@ -9128,7 +9153,7 @@ given VM.
 When this capability is enabled, KVM resets the VCPU when setting
 MP_STATE_INIT_RECEIVED through IOCTL.  The original MP_STATE is preserved.
 
-7.44 KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED
+7.45 KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED
 -------------------------------------------
 
 :Architectures: arm64
@@ -9139,7 +9164,7 @@ This capability indicate to the userspace whether a PFNMAP memory region
 can be safely mapped as cacheable. This relies on the presence of
 force write back (FWB) feature support on the hardware.
 
-7.45 KVM_CAP_ARM_SEA_TO_USER
+7.46 KVM_CAP_ARM_SEA_TO_USER
 ----------------------------
 
 :Architecture: arm64
@@ -9151,7 +9176,7 @@ When this capability is enabled, KVM may exit to userspace for SEAs taken to
 EL2 resulting from a guest access. See ``KVM_EXIT_ARM_SEA`` for more
 information.
 
-7.46 KVM_CAP_S390_USER_OPEREXEC
+7.47 KVM_CAP_S390_USER_OPEREXEC
 -------------------------------
 
 :Architectures: s390
@@ -9166,7 +9191,7 @@ helpful if user space wants to emulate instructions which are not
 This capability can be enabled dynamically even if VCPUs were already
 created and are running.
 
-7.47 KVM_CAP_S390_HPAGE_2G
+7.48 KVM_CAP_S390_HPAGE_2G
 --------------------------
 
 :Architectures: s390
