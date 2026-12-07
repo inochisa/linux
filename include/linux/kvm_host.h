@@ -859,6 +859,7 @@ struct kvm {
 	bool override_halt_poll_ns;
 	unsigned int max_halt_poll_ns;
 	u32 dirty_ring_size;
+	u8 dirty_ring_entry_order;
 	bool dirty_ring_with_bitmap;
 	bool vm_bugged;
 	bool vm_dead;
@@ -1634,6 +1635,9 @@ void kvm_arch_mmu_enable_log_dirty_pt_masked(struct kvm *kvm,
 					struct kvm_memory_slot *slot,
 					gfn_t gfn_offset,
 					unsigned long mask);
+#ifdef CONFIG_HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
+void kvm_arch_log_dirty_sync_order(struct kvm *kvm, u8 old_order, u8 new_order);
+#endif
 void kvm_arch_sync_dirty_log(struct kvm *kvm, struct kvm_memory_slot *memslot);
 
 #ifndef CONFIG_KVM_GENERIC_DIRTYLOG_READ_PROTECT

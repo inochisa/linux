@@ -5041,6 +5041,10 @@ static int kvm_vm_ioctl_check_extension_generic(struct kvm *kvm, long arg)
 #else
 		return 0;
 #endif
+#ifdef CONFIG_HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
+	case KVM_CAP_DIRTY_LOG_RING_ENTRY_ORDER:
+		return KVM_DIRTY_RING_ENTRY_ORDER_MAX;
+#endif
 #ifdef CONFIG_NEED_KVM_DIRTY_RING_WITH_BITMAP
 	case KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP:
 #endif
@@ -5193,6 +5197,28 @@ static int kvm_vm_ioctl_enable_cap_generic(struct kvm *kvm,
 			return -EINVAL;
 
 		return kvm_vm_ioctl_enable_dirty_log_ring(kvm, cap->args[0]);
+#ifdef CONFIG_HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
+	case KVM_CAP_DIRTY_LOG_RING_ENTRY_ORDER: {
+		u64 new_order = cap->args[0];
+		u8 old_order;
+
+		if (new_order > KVM_DIRTY_RING_ENTRY_ORDER_MAX)
+			return -E2BIG;
+
+		mutex_lock(&kvm->slots_lock);
+		if (kvm_use_dirty_bitmap(kvm)) {
+			mutex_unlock(&kvm->slots_lock);
+			return -EINVAL;
+		}
+
+		old_order = kvm->dirty_ring_entry_order;
+		WRITE_ONCE(kvm->dirty_ring_entry_order, new_order);
+		mutex_unlock(&kvm->slots_lock);
+
+		kvm_arch_log_dirty_sync_order(kvm, old_order, new_order);
+		return 0;
+	}
+#endif
 	case KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP: {
 		int r = -EINVAL;
 
@@ -5207,7 +5233,7 @@ static int kvm_vm_ioctl_enable_cap_generic(struct kvm *kvm,
 		 * there are no memslots, e.g. to ensure all memslots allocate
 		 * a bitmap after the capability is enabled.
 		 */
-		if (kvm_are_all_memslots_empty(kvm)) {
+		if (!kvm->dirty_ring_entry_order && kvm_are_all_memslots_empty(kvm)) {
 			kvm->dirty_ring_with_bitmap = true;
 			r = 0;
 		}
