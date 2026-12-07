@@ -275,7 +275,8 @@ int kvm_riscv_gstage_map_page(struct kvm_gstage *gstage,
 		 */
 		if (ptep_level > out_map->level) {
 			kvm_riscv_gstage_split_huge(gstage, pcache, gpa,
-						    out_map->level, true);
+						    page_size,
+						    true);
 		} else if (ALIGN_DOWN(PFN_PHYS(pte_pfn(ptep_get(ptep))), page_size) == hpa) {
 			kvm_riscv_gstage_update_pte_prot(gstage, ptep_level, gpa, ptep, prot);
 			out_map->level = ptep_level;
@@ -309,17 +310,23 @@ static inline unsigned long make_child_pte(unsigned long huge_pte, int index,
 
 bool kvm_riscv_gstage_split_huge(struct kvm_gstage *gstage,
 				 struct kvm_mmu_memory_cache *pcache,
-				 gpa_t addr, u32 target_level, bool flush)
+				 gpa_t addr, u64 target_page_size, bool flush)
 {
 	u32 current_level = gstage->pgd_levels - 1;
 	pte_t *next_ptep = (pte_t *)gstage->pgd;
 	unsigned long huge_pte, child_pte;
 	unsigned long child_page_size;
 	bool need_flush = false;
+	u32 target_level;
 	pte_t *ptep;
 	int i, ret;
 
 	if (!pcache)
+		return false;
+
+	ret = gstage_page_size_to_level(gstage, target_page_size, &target_level);
+	WARN_ON(ret);
+	if (ret)
 		return false;
 
 	while(current_level > target_level) {

@@ -66,7 +66,7 @@ int kvm_riscv_gstage_map_page(struct kvm_gstage *gstage,
 
 bool kvm_riscv_gstage_split_huge(struct kvm_gstage *gstage,
 				 struct kvm_mmu_memory_cache *pcache,
-				 gpa_t addr, u32 target_level, bool flush);
+				 gpa_t addr, u64 target_page_size, bool flush);
 
 enum kvm_riscv_gstage_op {
 	GSTAGE_OP_NOP = 0,	/* Nothing */
