@@ -113,15 +113,23 @@ static bool need_topup_split_caches_or_resched(struct kvm *kvm, int count)
 }
 
 static bool mmu_split_huge_pages(struct kvm_gstage *gstage,
-				 phys_addr_t start, phys_addr_t end)
+				 phys_addr_t start, phys_addr_t end,
+				 u64 page_size)
 {
 	struct kvm *kvm = gstage->kvm;
 	struct kvm_mmu_memory_cache *pcache = &kvm->arch.pgd_split_page_cache;
-	phys_addr_t addr = ALIGN_DOWN(start, PMD_SIZE);
-	phys_addr_t last_flush_gfn = addr >> PAGE_SHIFT;
+	u32 level = get_order(page_size) / kvm_riscv_gstage_index_bits;
+	phys_addr_t step, addr, last_flush_gfn;
 	int count = gstage->pgd_levels;
 	bool flush = false;
 	int ret;
+
+	if (level + 1 >= gstage->pgd_levels)
+		return false;
+
+	step = PAGE_SIZE << ((level + 1) * kvm_riscv_gstage_index_bits);
+	addr = ALIGN_DOWN(start, step);
+	last_flush_gfn = addr >> PAGE_SHIFT;
 
 	lockdep_assert_held_write(&kvm->mmu_lock);
 
@@ -149,9 +157,9 @@ static bool mmu_split_huge_pages(struct kvm_gstage *gstage,
 		if (!kvm->arch.pgd)
 			return flush;
 
-		flush |= kvm_riscv_gstage_split_huge(gstage, pcache, addr, 0, false);
+		flush |= kvm_riscv_gstage_split_huge(gstage, pcache, addr, page_size, false);
 
-		addr += PMD_SIZE;
+		addr += step;
 	}
 
 	return flush;
@@ -173,7 +181,7 @@ void kvm_arch_mmu_enable_log_dirty_pt_masked(struct kvm *kvm,
 
 	if (kvm_dirty_log_manual_protect_and_init_set(kvm)) {
 		if (READ_ONCE(eager_page_split))
-			mmu_split_huge_pages(&gstage, start, end);
+			mmu_split_huge_pages(&gstage, start, end, PAGE_SIZE);
 	}
 
 	/*
@@ -217,7 +225,7 @@ void kvm_arch_flush_shadow_memslot(struct kvm *kvm,
 	write_unlock(&kvm->mmu_lock);
 }
 
-static void mmu_split_memory_region(struct kvm *kvm, int slot)
+static void mmu_split_memory_region(struct kvm *kvm, int slot, u64 page_size)
 {
 	struct kvm_memslots *slots = kvm_memslots(kvm);
 	struct kvm_memory_slot *memslot = id_to_memslot(slots, slot);
@@ -229,7 +237,7 @@ static void mmu_split_memory_region(struct kvm *kvm, int slot)
 	kvm_riscv_gstage_init(&gstage, kvm);
 
 	write_lock(&kvm->mmu_lock);
-	flush = mmu_split_huge_pages(&gstage, start, end);
+	flush = mmu_split_huge_pages(&gstage, start, end, page_size);
 	write_unlock(&kvm->mmu_lock);
 
 	if (flush)
@@ -251,7 +259,7 @@ void kvm_arch_commit_memory_region(struct kvm *kvm,
 		mmu_wp_memory_region(kvm, new->id);
 
 		if (READ_ONCE(eager_page_split))
-			mmu_split_memory_region(kvm, new->id);
+			mmu_split_memory_region(kvm, new->id, PAGE_SIZE);
 	}
 }
 
