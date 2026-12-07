@@ -3627,9 +3627,9 @@ int kvm_clear_guest(struct kvm *kvm, gpa_t gpa, unsigned long len)
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_clear_guest);
 
-void mark_page_dirty_in_slot(struct kvm *kvm,
-			     const struct kvm_memory_slot *memslot,
-		 	     gfn_t gfn)
+void mark_page_dirty_in_slot_order(struct kvm *kvm,
+				   const struct kvm_memory_slot *memslot,
+				   gfn_t gfn, unsigned int order)
 {
 	struct kvm_vcpu *vcpu = kvm_get_running_vcpu();
 
@@ -3646,10 +3646,18 @@ void mark_page_dirty_in_slot(struct kvm *kvm,
 		u32 slot = (memslot->as_id << 16) | memslot->id;
 
 		if (kvm->dirty_ring_size && vcpu)
-			kvm_dirty_ring_push(vcpu, slot, rel_gfn);
-		else if (memslot->dirty_bitmap)
+			kvm_dirty_ring_push(vcpu, slot, rel_gfn, order);
+		else if (!WARN_ON_ONCE(order) && memslot->dirty_bitmap)
 			set_bit_le(rel_gfn, memslot->dirty_bitmap);
 	}
+}
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(mark_page_dirty_in_slot_order);
+
+void mark_page_dirty_in_slot(struct kvm *kvm,
+			     const struct kvm_memory_slot *memslot,
+			     gfn_t gfn)
+{
+	mark_page_dirty_in_slot_order(kvm, memslot, gfn, 0);
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(mark_page_dirty_in_slot);
 

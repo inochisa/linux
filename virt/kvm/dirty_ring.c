@@ -4,6 +4,7 @@
  *
  * Copyright 2019 Red Hat, Inc.
  */
+#include <linux/bitfield.h>
 #include <linux/kvm_host.h>
 #include <linux/kvm.h>
 #include <linux/vmalloc.h>
@@ -93,9 +94,9 @@ static inline void kvm_dirty_gfn_set_invalid(struct kvm_dirty_gfn *gfn)
 	smp_store_release(&gfn->flags, 0);
 }
 
-static inline void kvm_dirty_gfn_set_dirtied(struct kvm_dirty_gfn *gfn)
+static inline void kvm_dirty_gfn_set_flag(struct kvm_dirty_gfn *gfn, u32 flag)
 {
-	gfn->flags = KVM_DIRTY_GFN_F_DIRTY;
+	WRITE_ONCE(gfn->flags, flag);
 }
 
 static inline bool kvm_dirty_gfn_harvested(struct kvm_dirty_gfn *gfn)
@@ -216,10 +217,12 @@ int kvm_dirty_ring_reset(struct kvm *kvm, struct kvm_dirty_ring *ring,
 	return 0;
 }
 
-void kvm_dirty_ring_push(struct kvm_vcpu *vcpu, u32 slot, u64 offset)
+void kvm_dirty_ring_push(struct kvm_vcpu *vcpu, u32 slot, u64 offset,
+			 unsigned int order)
 {
 	struct kvm_dirty_ring *ring = &vcpu->dirty_ring;
 	struct kvm_dirty_gfn *entry;
+	u32 flag;
 
 	/* It should never get full */
 	WARN_ON_ONCE(kvm_dirty_ring_full(ring));
@@ -228,12 +231,16 @@ void kvm_dirty_ring_push(struct kvm_vcpu *vcpu, u32 slot, u64 offset)
 
 	entry->slot = slot;
 	entry->offset = offset;
+
+	flag = KVM_DIRTY_GFN_F_DIRTY;
+	flag |= FIELD_PREP(KVM_DIRTY_GFN_F_ORDER_MASK, order);
+
 	/*
 	 * Make sure the data is filled in before we publish this to
 	 * the userspace program.  There's no paired kernel-side reader.
 	 */
 	smp_wmb();
-	kvm_dirty_gfn_set_dirtied(entry);
+	kvm_dirty_gfn_set_flag(entry, flag);
 	ring->dirty_index++;
 	trace_kvm_dirty_ring_push(ring, slot, offset);
 
