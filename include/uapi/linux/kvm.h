@@ -1534,6 +1534,8 @@ struct kvm_enc_region {
 #define KVM_DIRTY_GFN_F_DIRTY           _BITUL(0)
 #define KVM_DIRTY_GFN_F_RESET           _BITUL(1)
 #define KVM_DIRTY_GFN_F_MASK            0x3
+#define KVM_DIRTY_GFN_F_ORDER_SHIFT     2
+#define KVM_DIRTY_GFN_F_ORDER_MASK      (0x3fU << KVM_DIRTY_GFN_F_ORDER_SHIFT)
 
 /*
  * KVM dirty rings should be mapped at KVM_DIRTY_LOG_PAGE_OFFSET of
