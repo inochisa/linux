@@ -5041,6 +5041,10 @@ static int kvm_vm_ioctl_check_extension_generic(struct kvm *kvm, long arg)
 #else
 		return 0;
 #endif
+#ifdef CONFIG_HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
+	case KVM_CAP_DIRTY_RING_LOG_HUGEPAGE:
+		return KVM_DIRTY_RING_ENTRY_ORDER_MAX;
+#endif
 #ifdef CONFIG_NEED_KVM_DIRTY_RING_WITH_BITMAP
 	case KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP:
 #endif
@@ -5193,6 +5197,31 @@ static int kvm_vm_ioctl_enable_cap_generic(struct kvm *kvm,
 			return -EINVAL;
 
 		return kvm_vm_ioctl_enable_dirty_log_ring(kvm, cap->args[0]);
+#ifdef CONFIG_HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
+	case KVM_CAP_DIRTY_RING_LOG_HUGEPAGE: {
+		u64 order = cap->args[0];
+		int r = 0;
+
+		if (order > KVM_DIRTY_RING_ENTRY_ORDER_MAX)
+			return -E2BIG;
+
+		if (kvm->dirty_ring_entry_order)
+			return -EINVAL;
+
+		mutex_lock(&kvm->lock);
+		mutex_lock(&kvm->slots_lock);
+
+		if (kvm->created_vcpus || !kvm->dirty_ring_size ||
+		    kvm->dirty_ring_with_bitmap)
+			r = -EINVAL;
+		else
+			kvm->dirty_ring_entry_order = order;
+
+		mutex_unlock(&kvm->slots_lock);
+		mutex_unlock(&kvm->lock);
+		return r;
+	}
+#endif
 	case KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP: {
 		int r = -EINVAL;
 
@@ -5207,7 +5236,7 @@ static int kvm_vm_ioctl_enable_cap_generic(struct kvm *kvm,
 		 * there are no memslots, e.g. to ensure all memslots allocate
 		 * a bitmap after the capability is enabled.
 		 */
-		if (kvm_are_all_memslots_empty(kvm)) {
+		if (!kvm->dirty_ring_entry_order && kvm_are_all_memslots_empty(kvm)) {
 			kvm->dirty_ring_with_bitmap = true;
 			r = 0;
 		}

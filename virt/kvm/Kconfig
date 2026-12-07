@@ -34,6 +34,11 @@ config HAVE_KVM_DIRTY_RING_ACQ_REL
        bool
        select HAVE_KVM_DIRTY_RING
 
+# Architectures that select this must define KVM_DIRTY_RING_ENTRY_ORDER_MAX.
+config HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
+	bool
+	depends on HAVE_KVM_DIRTY_RING
+
 # Allow enabling both the dirty bitmap and dirty ring. Only architectures
 # that need to dirty memory outside of a vCPU context should select this.
 config NEED_KVM_DIRTY_RING_WITH_BITMAP
