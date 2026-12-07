@@ -112,6 +112,22 @@ static bool need_topup_split_caches_or_resched(struct kvm *kvm, int count)
 	return kvm_mmu_memory_cache_nr_free_objects(cache) < count;
 }
 
+static u64 mmu_dirty_entry_page_size(struct kvm *kvm, bool logging)
+{
+	u8 order = READ_ONCE(kvm->dirty_ring_entry_order);
+
+	if (!logging)
+		return ULONG_MAX;
+
+	if (order >= PUD_ORDER)
+		return PUD_SIZE;
+
+	if (order >= PMD_ORDER)
+		return PMD_SIZE;
+
+	return PAGE_SIZE;
+}
+
 static bool mmu_split_huge_pages(struct kvm_gstage *gstage,
 				 phys_addr_t start, phys_addr_t end,
 				 u64 page_size)
@@ -190,6 +206,18 @@ void kvm_arch_mmu_enable_log_dirty_pt_masked(struct kvm *kvm,
 	 */
 }
 
+void kvm_arch_mmu_enable_log_dirty_pt_range(struct kvm *kvm,
+					    struct kvm_memory_slot *slot,
+					    gfn_t gfn_offset, u64 nr_pages)
+{
+	gfn_t start = slot->base_gfn + gfn_offset;
+	struct kvm_gstage gstage;
+
+	lockdep_assert_held_write(&kvm->mmu_lock);
+	kvm_riscv_gstage_init(&gstage, kvm);
+	kvm_riscv_gstage_wp_range(&gstage, gfn_to_gpa(start), gfn_to_gpa(start + nr_pages));
+}
+
 void kvm_arch_sync_dirty_log(struct kvm *kvm, struct kvm_memory_slot *memslot)
 {
 }
@@ -244,11 +272,33 @@ static void mmu_split_memory_region(struct kvm *kvm, int slot, u64 page_size)
 		kvm_flush_remote_tlbs_memslot(kvm, memslot);
 }
 
+void kvm_arch_log_dirty_sync_order(struct kvm *kvm, u8 old_order, u8 new_order)
+{
+	struct kvm_memory_slot *memslot;
+	struct kvm_memslots *slots;
+	u64 page_size;
+	int bkt;
+
+	if (!READ_ONCE(eager_page_split) || new_order >= old_order)
+		return;
+
+	mutex_lock(&kvm->slots_lock);
+	page_size = mmu_dirty_entry_page_size(kvm, true);
+	slots = kvm_memslots(kvm);
+	kvm_for_each_memslot(memslot, bkt, slots) {
+		if (kvm_slot_dirty_track_enabled(memslot) && !(memslot->flags & KVM_MEM_READONLY))
+			mmu_split_memory_region(kvm, memslot->id, page_size);
+	}
+	mutex_unlock(&kvm->slots_lock);
+}
+
 void kvm_arch_commit_memory_region(struct kvm *kvm,
 				struct kvm_memory_slot *old,
 				const struct kvm_memory_slot *new,
 				enum kvm_mr_change change)
 {
+	u64 page_size = PAGE_SIZE;
+
 	/*
 	 * At this point memslot has been committed and dirty pages will be
 	 * tracked while the memory slot is write protected.
@@ -258,8 +308,11 @@ void kvm_arch_commit_memory_region(struct kvm *kvm,
 			return;
 		mmu_wp_memory_region(kvm, new->id);
 
+		if (!kvm_use_dirty_bitmap(kvm))
+			page_size = mmu_dirty_entry_page_size(kvm, true);
+
 		if (READ_ONCE(eager_page_split))
-			mmu_split_memory_region(kvm, new->id, PAGE_SIZE);
+			mmu_split_memory_region(kvm, new->id, page_size);
 	}
 }
 
@@ -506,31 +559,13 @@ out:
 	return size;
 }
 
-static unsigned long transparent_hugepage_adjust(struct kvm *kvm,
-						 struct kvm_memory_slot *memslot,
-						 unsigned long hva,
-						 kvm_pfn_t *hfnp, gpa_t *gpa)
+static unsigned long transparent_hugepage_size(struct kvm *kvm,
+					       struct kvm_memory_slot *memslot,
+					       unsigned long hva)
 {
-	kvm_pfn_t hfn = *hfnp;
-
-	/*
-	 * Make sure the adjustment is done only for THP pages. Also make
-	 * sure that the HVA and GPA are sufficiently aligned and that the
-	 * block map is contained within the memslot.
-	 */
-	if (fault_supports_gstage_huge_mapping(memslot, hva, PMD_SIZE)) {
-		int sz;
-
-		sz = get_hva_mapping_size(kvm, hva);
-		if (sz < PMD_SIZE)
-			return sz;
-
-		*gpa &= PMD_MASK;
-		hfn &= ~(PTRS_PER_PMD - 1);
-		*hfnp = hfn;
-
+	if (fault_supports_gstage_huge_mapping(memslot, hva, PMD_SIZE) &&
+	    get_hva_mapping_size(kvm, hva) >= PMD_SIZE)
 		return PMD_SIZE;
-	}
 
 	return PAGE_SIZE;
 }
@@ -654,7 +689,7 @@ int kvm_riscv_mmu_map(struct kvm_vcpu *vcpu, struct kvm_memory_slot *memslot,
 {
 	int ret;
 	kvm_pfn_t hfn;
-	bool is_hugetlb;
+	bool is_hugetlb, pfnmap;
 	bool unused = false;
 	bool writable;
 	unsigned int vma_pageshift;
@@ -664,7 +699,7 @@ int kvm_riscv_mmu_map(struct kvm_vcpu *vcpu, struct kvm_memory_slot *memslot,
 	struct kvm_mmu_memory_cache *pcache = &vcpu->arch.mmu_page_cache;
 	bool logging = kvm_slot_dirty_track_enabled(memslot) &&
 		       !(memslot->flags & KVM_MEM_READONLY);
-	unsigned long vma_pagesize, mmu_seq;
+	unsigned long vma_pagesize, mmu_seq, dirty_entry_page_size;
 	struct kvm_gstage gstage;
 	struct page *page;
 
@@ -686,6 +721,8 @@ int kvm_riscv_mmu_map(struct kvm_vcpu *vcpu, struct kvm_memory_slot *memslot,
 
 	mmap_read_lock(current->mm);
 
+	dirty_entry_page_size = mmu_dirty_entry_page_size(kvm, logging);
+
 	vma = vma_lookup(current->mm, hva);
 	if (unlikely(!vma)) {
 		kvm_err("Failed to find VMA for hva 0x%lx\n", hva);
@@ -693,16 +730,19 @@ int kvm_riscv_mmu_map(struct kvm_vcpu *vcpu, struct kvm_memory_slot *memslot,
 		return -EFAULT;
 	}
 
+	pfnmap = vma->vm_flags & VM_PFNMAP;
+
 	is_hugetlb = vma_is_hugetlb(vma);
 	if (is_hugetlb)
 		vma_pageshift = huge_page_shift(hstate_vma(vma));
 	else
 		vma_pageshift = PAGE_SHIFT;
 	vma_pagesize = 1ULL << vma_pageshift;
-	if (logging || (vma->vm_flags & VM_PFNMAP))
+	if (pfnmap)
 		vma_pagesize = PAGE_SIZE;
 	else if (is_hugetlb)
 		vma_pagesize = hugetlb_mapping_size(memslot, hva, vma_pagesize);
+	vma_pagesize = min(vma_pagesize, dirty_entry_page_size);
 
 	/*
 	 * For hugetlb mappings, vma_pagesize might have been reduced from the
@@ -760,20 +800,24 @@ int kvm_riscv_mmu_map(struct kvm_vcpu *vcpu, struct kvm_memory_slot *memslot,
 	 * possible. Hugetlb mappings already selected their target size above,
 	 * so do not promote them through the THP helper.
 	 */
-	if (!logging && !is_hugetlb && vma_pagesize == PAGE_SIZE)
-		vma_pagesize = transparent_hugepage_adjust(kvm, memslot, hva, &hfn, &gpa);
-
-	if (writable) {
-		mark_page_dirty_in_slot(kvm, memslot, gfn);
-		ret = kvm_riscv_gstage_map_page(&gstage, pcache, gpa, hfn << PAGE_SHIFT,
-						vma_pagesize, false, true, out_map);
-	} else {
-		ret = kvm_riscv_gstage_map_page(&gstage, pcache, gpa, hfn << PAGE_SHIFT,
-						vma_pagesize, true, true, out_map);
+	if (!is_hugetlb && dirty_entry_page_size >= PMD_SIZE && (!logging || !pfnmap)) {
+		vma_pagesize = transparent_hugepage_size(kvm, memslot, hva);
+		hfn = ALIGN_DOWN(hfn, vma_pagesize >> PAGE_SHIFT);
 	}
 
-	if (ret)
+	ret = kvm_riscv_gstage_map_page(&gstage, pcache, gpa, PFN_PHYS(hfn), vma_pagesize,
+					!writable, true, out_map);
+	if (ret) {
 		kvm_err("Failed to map in G-stage\n");
+		goto out_unlock;
+	}
+
+	if (writable) {
+		u32 order = out_map->level * kvm_riscv_gstage_index_bits;
+
+		mark_page_dirty_in_slot_order(kvm, memslot,
+					      ALIGN_DOWN(gpa_to_gfn(gpa), BIT_ULL(order)), order);
+	}
 
 out_unlock:
 	kvm_release_faultin_page(kvm, page,
