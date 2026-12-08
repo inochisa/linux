@@ -2229,6 +2229,40 @@ static inline int mmu_invalidate_retry_gfn(struct kvm *kvm,
 	return 0;
 }
 
+static inline int mmu_invalidate_retry_gfn_range(struct kvm *kvm,
+						 unsigned long mmu_seq,
+						 gfn_t gfn, u64 nr_pages)
+{
+	gfn_t start, end;
+
+	lockdep_assert_held(&kvm->mmu_lock);
+	/*
+	 * If mmu_invalidate_in_progress is non-zero, then the range maintained
+	 * by kvm_mmu_notifier_invalidate_range_start contains all addresses
+	 * that might be being invalidated. Note that it may include some false
+	 * positives, due to shortcuts when handing concurrent invalidations.
+	 */
+	if (unlikely(kvm->mmu_invalidate_in_progress)) {
+		/*
+		 * Dropping mmu_lock after bumping mmu_invalidate_in_progress
+		 * but before updating the range is a KVM bug.
+		 */
+		if (WARN_ON_ONCE(kvm->mmu_invalidate_range_start == INVALID_GPA ||
+				 kvm->mmu_invalidate_range_end == INVALID_GPA))
+			return 1;
+
+		start = max(gfn, kvm->mmu_invalidate_range_start);
+		end = min(gfn + nr_pages, kvm->mmu_invalidate_range_end);
+
+		if (start < end)
+			return 1;
+	}
+
+	if (kvm->mmu_invalidate_seq != mmu_seq)
+		return 1;
+	return 0;
+}
+
 /*
  * This lockless version of the range-based retry check *must* be paired with a
  * call to the locked version after acquiring mmu_lock, i.e. this is safe to

@@ -567,7 +567,7 @@ static bool kvm_riscv_mmu_dirty_log_write_fault_fast(struct kvm *kvm,
 	pte_t old_pte, new_pte;
 	pte_t *ptep;
 	gfn_t gfn = gpa >> PAGE_SHIFT;
-	u32 ptep_level;
+	u32 ptep_level, ptep_order;
 	bool dirty_marked = false;
 	bool ret;
 
@@ -581,10 +581,27 @@ static bool kvm_riscv_mmu_dirty_log_write_fault_fast(struct kvm *kvm,
 		goto out_unlock;
 	}
 
-	if (!kvm_riscv_gstage_get_leaf(&gstage, gpa, &ptep, &ptep_level) ||
-	    ptep_level) {
+	ret = kvm_riscv_gstage_get_leaf(&gstage, gpa, &ptep, &ptep_level);
+	if (!ret)
+		goto out_unlock;
+
+	ptep_order = ptep_level * kvm_riscv_gstage_index_bits;
+	if (ptep_order > kvm->dirty_ring_entry_order) {
 		ret = false;
 		goto out_unlock;
+	}
+
+	/*
+	 * For huge page, we need to ensure there is no invalidated page
+	 * in the whole PTE range.
+	 */
+	if (ptep_order) {
+		u64 nr_pages = 1 << ptep_order;
+		gfn = ALIGN_DOWN(gfn, nr_pages);
+		if (mmu_invalidate_retry_gfn_range(kvm, mmu_seq, gfn, nr_pages)) {
+			ret = false;
+			goto out_unlock;
+		}
 	}
 
 	for (;;) {
@@ -595,7 +612,8 @@ static bool kvm_riscv_mmu_dirty_log_write_fault_fast(struct kvm *kvm,
 		}
 
 		if (!dirty_marked) {
-			mark_page_dirty_in_slot(kvm, memslot, gfn);
+			mark_page_dirty_in_slot_order(kvm, memslot, gfn,
+						      ptep_order);
 			dirty_marked = true;
 		}
 
@@ -621,8 +639,8 @@ out_unlock:
 	read_unlock(&kvm->mmu_lock);
 
 	if (ret) {
-		out_map->addr = gpa & PAGE_MASK;
-		out_map->level = 0;
+		out_map->addr = gfn_to_gpa(gfn);
+		out_map->level = ptep_level;
 		out_map->pte = new_pte;
 	}
 
