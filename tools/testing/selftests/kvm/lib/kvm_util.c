@@ -178,12 +178,21 @@ unsigned int kvm_check_cap(long cap)
 	return (unsigned int)ret;
 }
 
-void vm_enable_dirty_ring(struct kvm_vm *vm, u32 ring_size)
+void vm_enable_dirty_ring(struct kvm_vm *vm, u32 ring_size, u32 max_order)
 {
+	u32 supported_order;
+
 	if (vm_check_cap(vm, KVM_CAP_DIRTY_LOG_RING_ACQ_REL))
 		vm_enable_cap(vm, KVM_CAP_DIRTY_LOG_RING_ACQ_REL, ring_size);
 	else
 		vm_enable_cap(vm, KVM_CAP_DIRTY_LOG_RING, ring_size);
+
+	supported_order = vm_check_cap(vm, KVM_CAP_DIRTY_RING_LOG_HUGEPAGE);
+	__TEST_REQUIRE(supported_order >= max_order,
+		       "Requested order %u, host maximum %u", max_order, supported_order);
+	if (supported_order)
+		vm_enable_cap(vm, KVM_CAP_DIRTY_RING_LOG_HUGEPAGE, max_order);
+
 	vm->dirty_ring_size = ring_size;
 }
 

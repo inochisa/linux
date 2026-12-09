@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <signal.h>
 #include <errno.h>
+#include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/bitops.h>
 #include <linux/atomic.h>
@@ -233,6 +234,7 @@ static enum log_mode_t host_log_mode_option = LOG_MODE_ALL;
 static enum log_mode_t host_log_mode;
 static pthread_t vcpu_thread;
 static u32 test_dirty_ring_count = TEST_DIRTY_RING_COUNT;
+static u32 test_dirty_ring_entry_order = 0;
 
 static bool clear_log_supported(void)
 {
@@ -316,17 +318,20 @@ static void dirty_ring_create_vm_done(struct kvm_vm *vm)
 	 * of the vcpu creation.
 	 */
 	vm_enable_dirty_ring(vm, test_dirty_ring_count *
-			     sizeof(struct kvm_dirty_gfn));
+			     sizeof(struct kvm_dirty_gfn),
+			     test_dirty_ring_entry_order);
 }
 
-static inline bool dirty_gfn_is_dirtied(struct kvm_dirty_gfn *gfn)
+static inline bool dirty_gfn_is_dirtied(struct kvm_dirty_gfn *gfn, u32 *flags)
 {
-	return smp_load_acquire(&gfn->flags) == KVM_DIRTY_GFN_F_DIRTY;
+	*flags = smp_load_acquire(&gfn->flags);
+	return (*flags & KVM_DIRTY_GFN_F_MASK) == KVM_DIRTY_GFN_F_DIRTY;
 }
 
-static inline void dirty_gfn_set_collected(struct kvm_dirty_gfn *gfn)
+static inline void dirty_gfn_set_collected(struct kvm_dirty_gfn *gfn, u32 flags)
 {
-	smp_store_release(&gfn->flags, KVM_DIRTY_GFN_F_RESET);
+	smp_store_release(&gfn->flags, (flags & KVM_DIRTY_GFN_F_ORDER_MASK) |
+			  KVM_DIRTY_GFN_F_RESET);
 }
 
 static u32 dirty_ring_collect_one(struct kvm_dirty_gfn *dirty_gfns,
@@ -334,19 +339,41 @@ static u32 dirty_ring_collect_one(struct kvm_dirty_gfn *dirty_gfns,
 				  u32 num_pages, u32 *fetch_index)
 {
 	struct kvm_dirty_gfn *cur;
+	u32 flags, order;
+	u64 pages, gfn;
 	u32 count = 0;
 
 	while (true) {
 		cur = &dirty_gfns[*fetch_index % test_dirty_ring_count];
-		if (!dirty_gfn_is_dirtied(cur))
+		if (!dirty_gfn_is_dirtied(cur, &flags))
 			break;
+
+		order = FIELD_GET(KVM_DIRTY_GFN_F_ORDER_MASK, flags);
+
+		TEST_ASSERT(order <= test_dirty_ring_entry_order,
+			    "Order overflow %u > %u", order,
+			    test_dirty_ring_entry_order);
 		TEST_ASSERT(cur->slot == slot, "Slot number didn't match: "
 			    "%u != %u", cur->slot, slot);
 		TEST_ASSERT(cur->offset < num_pages, "Offset overflow: "
 			    "0x%llx >= 0x%x", cur->offset, num_pages);
-		__set_bit_le(cur->offset, bitmap);
+
+		pages = 1ULL << order;
+		gfn = guest_test_phys_mem / host_page_size + cur->offset;
+
+		TEST_ASSERT(pages + cur->offset <= num_pages,
+			    "Entry range overflow: 0x%llx + 0x%"PRIx64" > 0x%x",
+			    cur->offset, pages, num_pages);
+		TEST_ASSERT_EQ(gfn % pages, 0);
+
+		if (order > 3) {
+			memset((u8 *)bitmap + cur->offset / 8, 0xff, pages / 8);
+		} else {
+			for (u64 i = 0; i < pages; i++)
+				__set_bit_le(cur->offset + i, bitmap);
+		}
 		dirty_ring_last_page = cur->offset;
-		dirty_gfn_set_collected(cur);
+		dirty_gfn_set_collected(cur, flags);
 		(*fetch_index)++;
 		count++;
 	}
@@ -514,6 +541,10 @@ static void vm_dirty_log_verify(enum vm_guest_mode mode, unsigned long **bmap)
 				continue;
 
 			if (host_log_mode == LOG_MODE_DIRTY_RING) {
+				/* A large entry can cover pages the guest didn't write. */
+				if (test_dirty_ring_entry_order && val < iteration)
+					continue;
+
 				/*
 				 * The last page in the ring from previous
 				 * iteration can be written with the value
@@ -593,6 +624,7 @@ struct test_params {
 
 static void run_test(enum vm_guest_mode mode, void *arg)
 {
+	enum vm_mem_backing_src_type backing_type = VM_MEM_SRC_ANONYMOUS;
 	struct test_params *p = arg;
 	struct kvm_vcpu *vcpu;
 	struct kvm_vm *vm;
@@ -625,13 +657,16 @@ static void run_test(enum vm_guest_mode mode, void *arg)
 	guest_num_pages = (1ul << (DIRTY_MEM_BITS - vm->page_shift)) + 3;
 	guest_num_pages = vm_adjust_num_guest_pages(mode, guest_num_pages);
 
+	if (test_dirty_ring_entry_order && thp_configured())
+		backing_type = VM_MEM_SRC_ANONYMOUS_THP;
+
 	host_page_size = getpagesize();
 	host_num_pages = vm_num_host_pages(mode, guest_num_pages);
 
 	if (!p->phys_offset) {
 		guest_test_phys_mem = (vm->max_gfn - guest_num_pages) *
 				      guest_page_size;
-		guest_test_phys_mem = align_down(guest_test_phys_mem, host_page_size);
+		guest_test_phys_mem = align_down(guest_test_phys_mem, get_backing_src_pagesz(backing_type));
 	} else {
 		guest_test_phys_mem = p->phys_offset;
 	}
@@ -653,7 +688,7 @@ static void run_test(enum vm_guest_mode mode, void *arg)
 	bmap[1] = bitmap_zalloc(host_num_pages);
 
 	/* Add an extra memory slot for testing dirty logging */
-	vm_userspace_mem_region_add(vm, VM_MEM_SRC_ANONYMOUS,
+	vm_userspace_mem_region_add(vm, backing_type,
 				    guest_test_phys_mem,
 				    TEST_MEM_SLOT_INDEX,
 				    guest_num_pages,
@@ -847,7 +882,7 @@ int main(int argc, char *argv[])
 
 	guest_modes_append_default();
 
-	while ((opt = getopt(argc, argv, "c:hi:I:p:m:M:")) != -1) {
+	while ((opt = getopt(argc, argv, "c:hi:I:p:m:e:M:")) != -1) {
 		switch (opt) {
 		case 'c':
 			test_dirty_ring_count = strtol(optarg, NULL, 10);
@@ -863,6 +898,9 @@ int main(int argc, char *argv[])
 			break;
 		case 'm':
 			guest_modes_cmdline(optarg);
+			break;
+		case 'e':
+			test_dirty_ring_entry_order = strtoul(optarg, NULL, 10);
 			break;
 		case 'M':
 			if (!strcmp(optarg, "all")) {
@@ -896,6 +934,17 @@ int main(int argc, char *argv[])
 
 	pr_info("Test iterations: %"PRIu64", interval: %"PRIu64" (ms)\n",
 		p.iterations, p.interval);
+
+	if (test_dirty_ring_entry_order > 0) {
+		if (host_log_mode_option == LOG_MODE_ALL) {
+			pr_info("Only enable dirty-ring mode for huge-page "
+				"log entry support\n");
+			host_log_mode_option = LOG_MODE_DIRTY_RING;
+		}
+
+		TEST_ASSERT(host_log_mode_option == LOG_MODE_DIRTY_RING,
+			    "Huge-page log entries require dirty-ring mode");
+	}
 
 	if (host_log_mode_option == LOG_MODE_ALL) {
 		/* Run each log mode */

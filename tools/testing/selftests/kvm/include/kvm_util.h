@@ -611,7 +611,7 @@ static inline void vm_guest_mem_allocate(struct kvm_vm *vm, gpa_t gpa,
 	vm_guest_mem_fallocate(vm, gpa, size, false);
 }
 
-void vm_enable_dirty_ring(struct kvm_vm *vm, u32 ring_size);
+void vm_enable_dirty_ring(struct kvm_vm *vm, u32 ring_size, u32 max_order);
 const char *vm_guest_mode_string(u32 i);
 
 void kvm_vm_free(struct kvm_vm *vmp);
