@@ -1639,6 +1639,9 @@ void kvm_arch_mmu_enable_log_dirty_pt_masked(struct kvm *kvm,
 					unsigned long mask);
 #ifdef CONFIG_HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
 void kvm_arch_log_dirty_sync_order(struct kvm *kvm, u8 old_order, u8 new_order);
+void kvm_arch_mmu_enable_log_dirty_pt_range(struct kvm *kvm,
+					    struct kvm_memory_slot *slot,
+					    gfn_t gfn_offset, u64 nr_pages);
 #endif
 void kvm_arch_sync_dirty_log(struct kvm *kvm, struct kvm_memory_slot *memslot);
 

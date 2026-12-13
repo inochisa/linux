@@ -51,7 +51,8 @@ static bool kvm_dirty_ring_full(struct kvm_dirty_ring *ring)
 	return kvm_dirty_ring_used(ring) >= ring->size;
 }
 
-static void kvm_reset_dirty_gfn(struct kvm *kvm, u32 slot, u64 offset, u64 mask)
+static struct kvm_memory_slot *kvm_dirty_ring_get_memslot(struct kvm *kvm, u32 slot,
+							  u64 offset, u64 size)
 {
 	struct kvm_memory_slot *memslot;
 	int as_id, id;
@@ -60,18 +61,50 @@ static void kvm_reset_dirty_gfn(struct kvm *kvm, u32 slot, u64 offset, u64 mask)
 	id = (u16)slot;
 
 	if (as_id >= kvm_arch_nr_memslot_as_ids(kvm) || id >= KVM_USER_MEM_SLOTS)
-		return;
+		return NULL;
 
 	memslot = id_to_memslot(__kvm_memslots(kvm, as_id), id);
 
 	if (!memslot || offset >= memslot->npages ||
-	    offset + __fls(mask) >= memslot->npages)
+	    offset + size > memslot->npages)
+		return NULL;
+
+	return memslot;
+}
+
+static void kvm_reset_dirty_gfn(struct kvm *kvm, u32 slot, u64 offset, u64 mask)
+{
+	struct kvm_memory_slot *memslot;
+
+	memslot = kvm_dirty_ring_get_memslot(kvm, slot, offset, __fls(mask) + 1);
+	if (!memslot)
 		return;
 
 	KVM_MMU_LOCK(kvm);
 	kvm_arch_mmu_enable_log_dirty_pt_masked(kvm, memslot, offset, mask);
 	KVM_MMU_UNLOCK(kvm);
 }
+
+#ifdef CONFIG_HAVE_KVM_DIRTY_RING_HUGEPAGE_LOG
+static void kvm_reset_dirty_gfn_range(struct kvm *kvm, u32 slot,
+				      u64 offset, u64 nr_pages)
+{
+	struct kvm_memory_slot *memslot;
+
+	memslot = kvm_dirty_ring_get_memslot(kvm, slot, offset, nr_pages);
+	if (!memslot)
+		return;
+
+	KVM_MMU_LOCK(kvm);
+	kvm_arch_mmu_enable_log_dirty_pt_range(kvm, memslot, offset, nr_pages);
+	KVM_MMU_UNLOCK(kvm);
+}
+#else
+static inline void kvm_reset_dirty_gfn_range(struct kvm *kvm, u32 slot,
+					     u64 offset, u64 nr_pages)
+{
+}
+#endif
 
 int kvm_dirty_ring_alloc(struct kvm *kvm, struct kvm_dirty_ring *ring,
 			 int index, u32 size)
@@ -99,9 +132,14 @@ static inline void kvm_dirty_gfn_set_flag(struct kvm_dirty_gfn *gfn, u32 flag)
 	WRITE_ONCE(gfn->flags, flag);
 }
 
-static inline bool kvm_dirty_gfn_harvested(struct kvm_dirty_gfn *gfn)
+static inline u32 kvm_dirty_gfn_flags(const struct kvm_dirty_gfn *gfn)
 {
-	return smp_load_acquire(&gfn->flags) & KVM_DIRTY_GFN_F_RESET;
+	return smp_load_acquire(&gfn->flags);
+}
+
+static inline bool kvm_dirty_gfn_harvested(u32 flags)
+{
+	return flags & KVM_DIRTY_GFN_F_RESET;
 }
 
 int kvm_dirty_ring_reset(struct kvm *kvm, struct kvm_dirty_ring *ring,
@@ -119,10 +157,11 @@ int kvm_dirty_ring_reset(struct kvm *kvm, struct kvm_dirty_ring *ring,
 	 * offset).  Note, the offset may be adjusted backwards, e.g. so that
 	 * a sequence of gfns X, X-1, ... X-N-1 can be batched.
 	 */
-	u32 cur_slot, next_slot;
+	u32 cur_slot, next_slot, flags;
 	u64 cur_offset, next_offset;
 	unsigned long mask = 0;
 	struct kvm_dirty_gfn *entry;
+	u8 order;
 
 	/*
 	 * Ensure concurrent calls to KVM_RESET_DIRTY_RINGS are serialized,
@@ -138,7 +177,8 @@ int kvm_dirty_ring_reset(struct kvm *kvm, struct kvm_dirty_ring *ring,
 
 		entry = &ring->dirty_gfns[ring->reset_index & (ring->size - 1)];
 
-		if (!kvm_dirty_gfn_harvested(entry))
+		flags = kvm_dirty_gfn_flags(entry);
+		if (!kvm_dirty_gfn_harvested(flags))
 			break;
 
 		next_slot = READ_ONCE(entry->slot);
@@ -149,6 +189,15 @@ int kvm_dirty_ring_reset(struct kvm *kvm, struct kvm_dirty_ring *ring,
 
 		ring->reset_index++;
 		(*nr_entries_reset)++;
+
+		/* Reset huge page entry immediately */
+		order = FIELD_GET(KVM_DIRTY_GFN_F_ORDER_MASK, flags);
+		if (order) {
+			kvm_reset_dirty_gfn_range(kvm, next_slot,
+						  next_offset, BIT_ULL(order));
+			cond_resched();
+			continue;
+		}
 
 		if (mask) {
 			/*
@@ -198,10 +247,10 @@ int kvm_dirty_ring_reset(struct kvm *kvm, struct kvm_dirty_ring *ring,
 
 	/*
 	 * Perform a final reset if there are harvested entries that haven't
-	 * been processed, which is guaranteed if at least one harvested was
-	 * found.  The loop only performs a reset when the "next" entry can't
+	 * been processed, which is guaranteed if at least one entry was added
+	 * to the mask.  The loop only resets a batch when the "next" entry can't
 	 * be batched with the "current" entry(s), and that reset processes the
-	 * _current_ entry(s); i.e. the last harvested entry, a.k.a. next, will
+	 * _current_ entry(s); i.e. the last batched entry, a.k.a. next, will
 	 * always be left pending.
 	 */
 	if (mask)
